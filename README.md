@@ -4,7 +4,7 @@
 
 It pulls the day's real tide predictions and weather, computes the moon's
 solunar feeding windows from scratch, and scores the day into a single
-**Bite Index** from 0 to 100 — with a full breakdown of exactly why the
+**Bite Index** out of 100 — with a full breakdown of exactly why the
 score is what it is. No black box: every point is accounted for.
 
 ## Quick start
@@ -31,36 +31,41 @@ can also come from environment variables — see `.env.example`.
 ## How the Bite Index works
 
 The index starts from a base of **30** and adds six scored components,
-then clamps to 0–100:
+then clamps to **5–98** — never a perfect 100 or an absolute zero,
+because no day is either:
 
 | Component | Range | What it measures |
 |---|---|---|
-| Tide movement | +0…20 | The day's tidal range in feet (×7, capped). More moving water means stronger feeding currents. |
-| Solunar windows | +0…18 | Full marks when a **major** solunar window stacks on dawn or dusk; less for mid-day majors or minor-only days. |
-| Moon phase | +0…10 | Peaks at new and full moon, fades to zero near the quarter moons. |
-| Wind | −15…+12 | Scored out of 12, but strong wind goes *negative* — a day that's dangerous on open water drags the whole index down. |
-| Rain | +0…6 | Scales down linearly with the day's max rain chance. |
-| Pressure trend | +0…6 | Steady or gently rising pressure scores best; a sharp fall (front arriving) scores zero. |
+| Tide movement | +4…20 | The day's tidal range normalized against the location's *typical* range (config: `typical_range_ft`). A 2.6 ft day where 2.4 ft is typical is a strong tide day. |
+| Solunar windows | +4…18 | 18 when a **major** window stacks on dawn or dusk (±90 min), 12 for a major in daylight, 9 for a minor on dawn/dusk, 4 otherwise. |
+| Moon phase | +0…10 | Peaks at new and full moon, fades to zero at the quarter moons. |
+| Wind | −14…+12 | Banded: ≤8 mph +12 · ≤12 +8 · ≤16 +3 · ≤20 −6 · over 20 **−14**. Strong wind goes *negative* — a dangerous day on open water drags the whole index down. |
+| Rain | −10…+6 | Banded by max rain chance: ≤10% +6 · ≤30% +2 · ≤50% −4 · over 50% −10. |
+| Pressure trend | −6…+6 | Evening-minus-morning pressure. Best (+6) when pressure *eases down* gently — fish often feed ahead of a front. Steady +2, rising 0, climbing hard −5, dropping hard −6. |
 
-Ratings: **80+ Excellent · 65+ Good · 45+ Fair · 25+ Slow · below 25 Poor.**
+Ratings: **75+ Excellent · 60+ Good · 45+ Fair · 30+ Slow · below 30 Tough.**
 
-A worked example — 2.7 ft of tide movement (+19), a major solunar window
-on dawn (+18), a mid-cycle moon (+4), 23 mph wind (−14), no rain (+6),
-steady pressure (+2), plus the base 30 — lands on **65, "Good."** The
-test suite (`tests/test_scoring.py`) pins every one of those component
-values so the model can't drift silently.
+A worked example — 2.7 ft of tide movement at a 2.4 ft-typical spot
+(+19), a major solunar window on dawn (+18), a mid-cycle moon (+4),
+23 mph wind (−14), no rain (+6), steady pressure (+2), plus the base
+30 — lands on **65, "Good."** The test suite (`tests/test_scoring.py`)
+pins every one of those component values, and every scoring band, so
+the model can't drift silently.
 
 ### Best windows
 
-The forecast also ranks the day's fishing windows:
+The forecast also ranks the day's fishing windows. Candidates start
+with a base score — major solunar periods 40, tide turns and minor
+solunar periods 25, dawn/dusk windows 15 — and gain stacking bonuses
+(+20 over a major window, +15 over a tide turn or a dawn/dusk window).
+The top three *non-overlapping* windows win, presented chronologically:
 
 - **Tide turns** — one hour before each high/low through two hours after,
   while the new current gets moving.
 - **Major solunar periods** — two hours centered on moon transit
   (overhead) and anti-transit (underfoot).
 - **Minor solunar periods** — one hour centered on moonrise and moonset.
-
-Windows that stack on dawn, dusk, or each other rank higher.
+- **Dawn / dusk windows** — around first and last light.
 
 ### Tides
 

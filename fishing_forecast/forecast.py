@@ -29,6 +29,7 @@ def load_config(path: str | None) -> dict:
         "latitude": float(os.environ.get("FORECAST_LATITUDE", "28.32")),
         "longitude": float(os.environ.get("FORECAST_LONGITUDE", "-80.61")),
         "noaa_station": os.environ.get("NOAA_STATION_ID", "8721604"),
+        "typical_range_ft": float(os.environ.get("FORECAST_TYPICAL_RANGE_FT", "2.5")),
         "timezone": os.environ.get("FORECAST_TIMEZONE", "America/New_York"),
     }
     if path:
@@ -84,10 +85,11 @@ def build_forecast(cfg: dict, day: date, sample: dict | None = None) -> dict:
 
     movement = tides.total_movement_ft(extremes)
     midday_utc = datetime.combine(day, time(12, 0), tzinfo=timezone.utc)
+    phase_frac = solunar.moon_age_days(midday_utc) / solunar.SYNODIC_DAYS
     components = [
-        scoring.score_tide_movement(movement),
+        scoring.score_tide_movement(movement, float(cfg.get("typical_range_ft", 2.5))),
         scoring.score_solunar(major, minor, dawn, dusk),
-        scoring.score_moon_phase(sol.illumination, solunar.moon_age_days(midday_utc)),
+        scoring.score_moon_phase(phase_frac),
         scoring.score_wind(day_weather.max_wind_mph),
         scoring.score_rain(day_weather.max_rain_chance_pct),
         scoring.score_pressure(day_weather.pressure_trend_hpa),

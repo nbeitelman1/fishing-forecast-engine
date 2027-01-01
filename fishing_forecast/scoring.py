@@ -1,23 +1,27 @@
 """The Bite Index — how the forecast scores a fishing day.
 
-The index is a heuristic over real inputs (it is not a guarantee; the
-fish make their own decisions). It starts from a base of 30 and adds six
-scored components, then clamps to 0-100:
+The index is a transparent heuristic over real inputs (not a guarantee;
+the fish make their own decisions). It starts from a base of 30, adds
+six scored components, and clamps the result to 5-98 — never a perfect
+100 or an absolute zero, because no day is either.
 
-    Tide movement    +0..20   Total vertical tide movement for the day.
-                              More moving water = more feeding current.
-    Solunar windows  +0..18   Best when a major solunar window stacks
-                              on dawn or dusk.
-    Moon phase       +0..10   Strongest near new and full moons, weakest
-                              near the quarters.
-    Wind             -15..+12 Scored out of 12, but strong wind subtracts:
-                              a day that is dangerous on open water should
-                              drag the whole index down, not just score 0.
-    Rain             +0..6    Dry days score full marks.
-    Pressure trend   +0..6    Steady or gently rising pressure scores
-                              best; a sharp fall (front arriving) scores 0.
+    Tide movement    +4..20   The day's tidal range, normalized against
+                              the location's typical range. More moving
+                              water = more feeding current.
+    Solunar windows  +4..18   Full marks when a major solunar window
+                              stacks on dawn or dusk.
+    Moon phase       +0..10   Strongest at new and full moon, weakest
+                              at the quarters.
+    Wind             -14..+12 Banded. Strong wind goes negative: a day
+                              that is dangerous on open water drags the
+                              whole index down, not just to zero.
+    Rain             -10..+6  Banded. A soaking day goes negative too.
+    Pressure trend   -6..+6   Best when pressure eases down gently
+                              (fish often feed ahead of a front); steady
+                              is fine; a hard drop or a hard post-front
+                              climb both hurt.
 
-Ratings: 80+ Excellent, 65+ Good, 45+ Fair, 25+ Slow, below 25 Poor.
+Ratings: 75+ Excellent, 60+ Good, 45+ Fair, 30+ Slow, below 30 Tough.
 """
 
 from __future__ import annotations
@@ -45,135 +49,163 @@ class BiteIndex:
 
 
 VERDICTS = [
-    (80, "Excellent", "Excellent day — drop everything and go."),
-    (65, "Good", "Good day — worth the trip."),
-    (45, "Fair", "Fair day — fishable, pick your window carefully."),
-    (25, "Slow", "Slow day — the odds are against you."),
-    (0, "Poor", "Poor day — a good day to rig tackle instead."),
+    (75, "Excellent", "Go. This is one of the better days on the board."),
+    (60, "Good", "Good day — worth the trip."),
+    (45, "Fair", "Fishable. Work the windows and the moving water."),
+    (30, "Slow", "Slow on paper — go if you just want to be out there."),
+    (0, "Tough", "Tough conditions. A dock-and-coffee day for most."),
 ]
 
 
-def score_tide_movement(movement_ft: float) -> Component:
-    points = round(min(20.0, movement_ft * 7.0))
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return min(hi, max(lo, v))
+
+
+def score_tide_movement(range_ft: float, typical_range_ft: float) -> Component:
+    """Range normalized by the station's typical range: a 2.6 ft day at
+    a spot that normally moves 2.4 ft is a strong tide day."""
+    ratio = _clamp(range_ft / typical_range_ft, 0.0, 1.2) if typical_range_ft > 0 else 0.0
+    points = round(4 + (ratio / 1.2) * 16)
     return Component(
         "Tide movement", points, 20,
-        f"{movement_ft:.1f} ft of tide movement",
+        f"{range_ft:.1f} ft of tide movement",
     )
 
 
 def score_solunar(major_windows, minor_windows, dawn: datetime | None,
                   dusk: datetime | None) -> Component:
-    """Full marks when a major window overlaps dawn or dusk twilight."""
+    """Dawn/dusk are judged with a ±90-minute band around sunrise/sunset."""
 
-    def overlaps(window, moment, pad=timedelta(hours=1)) -> bool:
+    def hits(window, moment) -> bool:
         if moment is None:
             return False
-        return window[0] - pad <= moment <= window[1] + pad
+        return window[0] < moment + timedelta(minutes=90) and moment - timedelta(minutes=90) < window[1]
 
-    major_prime = any(overlaps(w, dawn) or overlaps(w, dusk) for w in major_windows)
-    minor_prime = any(overlaps(w, dawn) or overlaps(w, dusk) for w in minor_windows)
-    if major_prime:
-        points = 18
-        detail = "A major solunar window stacks on dawn or dusk"
-    elif major_windows:
-        points = 12
-        detail = "Major solunar windows fall mid-day"
-    elif minor_prime:
-        points = 10
-        detail = "A minor solunar window stacks on dawn or dusk"
-    elif minor_windows:
-        points = 6
-        detail = "Only minor solunar windows today"
+    def in_daylight(window) -> bool:
+        if dawn is None or dusk is None:
+            return False
+        return window[0] < dusk and dawn < window[1]
+
+    if any(hits(w, dawn) or hits(w, dusk) for w in major_windows):
+        points, detail = 18, "A major solunar window stacks on dawn or dusk"
+    elif any(in_daylight(w) for w in major_windows):
+        points, detail = 12, "A major solunar window falls in daylight"
+    elif any(hits(w, dawn) or hits(w, dusk) for w in minor_windows):
+        points, detail = 9, "A minor window stacks on dawn or dusk"
     else:
-        points = 3
-        detail = "No usable solunar windows today"
+        points, detail = 4, "No major window in daylight"
     return Component("Solunar windows", points, 18, detail)
 
 
-def score_moon_phase(illumination: float, age_days: float) -> Component:
-    """Peaks at new and full moon; the quarters are the dead spots."""
-    from .solunar import SYNODIC_DAYS
-
-    dist = min(age_days, abs(age_days - SYNODIC_DAYS / 2.0), SYNODIC_DAYS - age_days)
-    points = round(10.0 * max(0.0, 1.0 - dist / (SYNODIC_DAYS / 4.0)))
-    if dist < 1.5:
-        detail = "Near new or full moon — strongest solunar pull"
-    elif dist > 5.5:
-        detail = "Near the quarter moon — weakest solunar pull"
+def score_moon_phase(phase_frac: float) -> Component:
+    """phase_frac: 0 = new moon, 0.5 = full moon. Peaks at both ends."""
+    dist = min(abs(phase_frac), abs(phase_frac - 0.5), abs(phase_frac - 1.0))
+    points = round(_clamp(1.0 - dist / 0.25, 0.0, 1.0) * 10)
+    if dist < 0.06:
+        detail = "Right on a new/full moon — strongest solunar pull"
+    elif dist < 0.15:
+        detail = "A few days off a new/full moon"
     else:
         detail = "Mid-cycle moon — weaker solunar pull"
     return Component("Moon phase", points, 10, detail)
 
 
 def score_wind(max_wind_mph: float) -> Component:
-    points = max(-15, min(12, round(12.0 - max(0.0, max_wind_mph - 4.0) * 1.35)))
-    if max_wind_mph >= 20:
-        detail = f"Blowing {max_wind_mph:.0f} mph — a day to stay off open water"
-    elif max_wind_mph >= 12:
-        detail = f"Wind {max_wind_mph:.0f} mph — choppy, fish protected water"
+    w = max_wind_mph
+    if w <= 8:
+        points, detail = 12, f"Light wind, max {w:.0f} mph"
+    elif w <= 12:
+        points, detail = 8, f"Moderate wind, max {w:.0f} mph"
+    elif w <= 16:
+        points, detail = 3, f"Breezy, max {w:.0f} mph — workable inshore"
+    elif w <= 20:
+        points, detail = -6, f"Stiff wind, max {w:.0f} mph — tough casting"
     else:
-        detail = f"Wind {max_wind_mph:.0f} mph — comfortable on the water"
+        points, detail = -14, f"Blowing {w:.0f} mph — a day to stay off open water"
     return Component("Wind", points, 12, detail)
 
 
 def score_rain(max_rain_chance_pct: float) -> Component:
-    points = round(6.0 * (1.0 - max_rain_chance_pct / 100.0))
-    return Component(
-        "Rain", points, 6,
-        f"Rain chance {max_rain_chance_pct:.0f}%" + (" — dry day" if max_rain_chance_pct < 10 else ""),
-    )
+    r = max_rain_chance_pct
+    if r <= 10:
+        points, detail = 6, f"Rain chance {r:.0f}% — dry day"
+    elif r <= 30:
+        points, detail = 2, f"Rain chance {r:.0f}%"
+    elif r <= 50:
+        points, detail = -4, f"Rain chance {r:.0f}% — expect interruptions"
+    else:
+        points, detail = -10, f"Rain chance {r:.0f}% — wet day"
+    return Component("Rain", points, 6, detail)
 
 
 def score_pressure(trend_hpa: float) -> Component:
-    if trend_hpa < -5.0:
-        points, label = 0, "falling fast"
-    elif trend_hpa < -1.0:
-        points, label = 3, "falling"
-    elif trend_hpa <= 1.0:
-        points, label = 2, "steady"
-    elif trend_hpa <= 3.0:
-        points, label = 4, "rising gently"
+    """Trend across the fishing day (evening minus morning pressure)."""
+    t = trend_hpa
+    if t < -5:
+        points, detail = -6, f"Pressure dropping hard ({t:+.1f} hPa) — front moving through"
+    elif t <= -0.5:
+        points, detail = 6, f"Pressure easing down ({t:+.1f} hPa) — fish often feed ahead of a front"
+    elif t <= 1.5:
+        points, detail = 2, f"Pressure steady ({t:+.1f} hPa)"
+    elif t <= 3:
+        points, detail = 0, f"Pressure rising ({t:+.1f} hPa)"
     else:
-        points, label = 5, "rising"
-    return Component(
-        "Pressure trend", points, 6,
-        f"Pressure {label} ({trend_hpa:+.1f} hPa)",
-    )
+        points, detail = -5, f"Pressure climbing hard ({t:+.1f} hPa) — post-front lockjaw is common"
+    return Component("Pressure trend", points, 6, detail)
 
 
 def bite_index(components: list[Component]) -> BiteIndex:
     total = int(round(BASE_SCORE + sum(c.points for c in components)))
-    total = max(0, min(100, total))
+    total = int(_clamp(total, 5, 98))
     for threshold, rating, verdict in VERDICTS:
         if total >= threshold:
             return BiteIndex(total=total, rating=rating, verdict=verdict, components=components)
-    return BiteIndex(total=total, rating="Poor", verdict=VERDICTS[-1][2], components=components)
+    return BiteIndex(total=total, rating="Tough", verdict=VERDICTS[-1][2], components=components)
 
 
 def rank_windows(tide_windows, major_windows, minor_windows,
                  dawn: datetime | None, dusk: datetime | None) -> list[dict]:
-    """Rank the day's fishing windows: tide turns and solunar periods,
-    boosted when they stack on each other or on dawn/dusk."""
-    candidates = []
-    for start, end, label in tide_windows:
-        candidates.append({"start": start, "end": end, "label": label, "kind": "tide", "score": 3.0})
+    """Rank the day's fishing windows the way the forecast does: majors
+    start at 40, tide turns and minors at 25, dawn/dusk windows at 15,
+    with bonuses for stacking (+20 over a major, +15 over a tide turn or
+    a dawn/dusk window). The top three non-overlapping windows win and
+    are presented chronologically."""
+    cands: list[dict] = []
     for start, end in major_windows:
-        candidates.append({"start": start, "end": end, "label": "Major solunar window",
-                           "kind": "major", "score": 3.0,
-                           "note": "Moon overhead or underfoot — peak solunar activity"})
+        cands.append({"start": start, "end": end, "label": "Major solunar window",
+                      "note": "Moon overhead or underfoot — peak solunar activity", "score": 40.0})
     for start, end in minor_windows:
-        candidates.append({"start": start, "end": end, "label": "Minor solunar window",
-                           "kind": "minor", "score": 2.0,
-                           "note": "Moonrise or moonset — a shorter feeding bump"})
-    for cand in candidates:
-        for moment, name in ((dawn, "dawn"), (dusk, "dusk")):
-            if moment is not None and cand["start"] <= moment <= cand["end"]:
-                cand["score"] += 2.0
-                cand["note"] = cand.get("note", "") + f" Stacks on {name}."
-        for other in candidates:
-            if other is not cand and other["start"] < cand["end"] and cand["start"] < other["end"]:
-                cand["score"] += 0.5  # stacking with another window type
-        if cand["kind"] == "tide" and "note" not in cand:
-            cand["note"] = "Current starts moving after the turn — fish move up to feed"
-    candidates.sort(key=lambda c: (-c["score"], c["start"]))
-    return candidates
+        cands.append({"start": start, "end": end, "label": "Minor solunar window",
+                      "note": "Moonrise or moonset — a shorter feeding bump", "score": 25.0})
+    for start, end, label in tide_windows:
+        note = ("Current starts falling after the high — bait gets pushed off the flats"
+                if "High" in label else
+                "Current starts flooding after the low — fish move up to feed")
+        cands.append({"start": start, "end": end, "label": label, "note": note, "score": 25.0})
+    if dawn is not None:
+        cands.append({"start": dawn - timedelta(minutes=30), "end": dawn + timedelta(hours=2),
+                      "label": "Dawn window", "note": "First light, low light on the water", "score": 15.0})
+    if dusk is not None:
+        cands.append({"start": dusk - timedelta(hours=2), "end": dusk + timedelta(minutes=30),
+                      "label": "Dusk window", "note": "Last light — a classic topwater hour", "score": 15.0})
+
+    def overlaps(a, b) -> bool:
+        return a["start"] < b["end"] and b["start"] < a["end"]
+
+    for cand in cands:
+        for other in cands:
+            if other is cand or not overlaps(cand, other):
+                continue
+            if "Major" in other["label"]:
+                cand["score"] += 20
+            elif "tide turn" in other["label"] or other["label"] in ("Dawn window", "Dusk window"):
+                cand["score"] += 15
+
+    picked: list[dict] = []
+    for cand in sorted(cands, key=lambda c: -c["score"]):
+        if len(picked) >= 3:
+            break
+        if any(overlaps(cand, p) for p in picked):
+            continue
+        picked.append(cand)
+    return sorted(picked, key=lambda c: c["start"])

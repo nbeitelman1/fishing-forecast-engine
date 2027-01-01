@@ -91,6 +91,6 @@ def tide_turn_windows(extremes: list[TideExtreme]) -> list[tuple[datetime, datet
     through two hours after it, while the new current gets moving."""
     out = []
     for ex in extremes:
-        label = "low tide turn" if ex.kind == "L" else "high tide turn"
+        label = "Low tide turn" if ex.kind == "L" else "High tide turn"
         out.append((ex.when - timedelta(hours=1), ex.when + timedelta(hours=2), label))
     return out
